@@ -120,16 +120,25 @@ def is_likely_product_url(url: str, platform: str) -> bool:
 
 
 def _run_ddg_search(query: str, max_results: int = 15) -> list[dict]:
-    """Execute a DuckDuckGo text search politely."""
+    """Execute a search politely across yahoo/google/auto backends."""
     if DDGS is None:
         raise RuntimeError("Neither 'ddgs' nor 'duckduckgo-search' is installed.")
 
-    results: list[dict] = []
-    with DDGS() as ddgs:
-        raw = ddgs.text(query, region="in-en", max_results=max_results)
-        if raw:
-            results.extend(raw)
-    return results
+    for backend in ("yahoo", "google", "auto"):
+        try:
+            with DDGS() as ddgs:
+                raw = ddgs.text(query, region="in-en", max_results=max_results, backend=backend)
+                if raw:
+                    filtered = [
+                        r for r in raw
+                        if "bing.com/aclick" not in (r.get("href") or r.get("url") or "")
+                    ]
+                    if filtered:
+                        return filtered
+        except Exception as exc:
+            logger.debug("Search backend '%s' failed for (%s): %s", backend, query, exc)
+            continue
+    return []
 
 
 def discover_candidates(

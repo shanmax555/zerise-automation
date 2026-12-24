@@ -506,27 +506,146 @@ def extract_product_from_html(
     )
 
 
+def _is_waf_block_page(html_text: str) -> bool:
+    """Detect tiny Akamai/Cloudflare block pages (e.g., Myntra 483-byte Site Maintenance)."""
+    if len(html_text) < 2000:
+        lower = html_text.lower()
+        if any(marker in lower for marker in ("site maintenance", "access denied", "attention required", "just a moment")):
+            return True
+    return False
+
+
+def _find_image_via_search(title: str, platform: str) -> Optional[str]:
+    """Discover and HTTP-200 verify a product image via Bing Image Search when storefront HTML is WAF-blocked."""
+    import html as html_lib
+    from urllib.parse import quote_plus
+
+    query = f"{title} {platform}".strip()
+    search_url = f"https://www.bing.com/images/search?q={quote_plus(query)}"
+    headers = _build_headers()
+    raw_html = ""
+
+    if curl_requests is not None:
+        try:
+            resp = curl_requests.get(
+                search_url,
+                headers=headers,
+                impersonate=random.choice(_IMPERSONATE_PROFILES),
+                timeout=12,
+                allow_redirects=True,
+            )
+            if resp.status_code == 200:
+                raw_html = resp.text
+        except Exception:
+            pass
+
+    if not raw_html:
+        try:
+            with httpx.Client(follow_redirects=True, timeout=12, headers=headers) as client:
+                resp = client.get(search_url)
+                if resp.status_code == 200:
+                    raw_html = resp.text
+        except Exception:
+            return None
+
+    if not raw_html:
+        return None
+
+    unescaped = html_lib.unescape(raw_html)
+    murls = re.findall(r'"murl"\s*:\s*"(https?://[^"]+)"', unescaped)
+    if not murls:
+        return None
+
+    # Prioritize platform CDNs, strictly exclude Amazon/non-product images
+    cdn_hints = {
+        "Myntra": ("myntassets.com",),
+        "Meesho": ("meesho.com",),
+        "Flipkart": ("flixcart.com",),
+        "Ajio": ("ajio.com",),
+    }.get(platform, ())
+
+    preferred: list[str] = []
+    others: list[str] = []
+    for u in murls:
+        low = u.lower()
+        if "amazon." in low or "media-amazon" in low or "amzn." in low:
+            continue
+        if not is_valid_image_candidate(u):
+            continue
+        if any(h in low for h in cdn_hints):
+            preferred.append(u)
+        else:
+            others.append(u)
+
+    for img_url in (preferred + others)[:6]:
+        if verify_image_url(img_url):
+            return img_url
+    return None
+
+
+def _verify_from_search_metadata(candidate: SearchCandidate) -> Optional[Product]:
+    """Fallback when storefront HTML is WAF-blocked on cloud IPs: verify price/rating from snippet and image via search."""
+    combined = f"{candidate.title} {candidate.snippet}"
+    price = parse_price(combined)
+    if price is None or price < MIN_PRICE_INR or price > MAX_PRICE_INR:
+        return None
+
+    rating: Optional[float] = None
+    m_rat = re.search(r"\b([0-5]\.\d)\s*(?:★|stars?|out of 5|/5)\b", combined, re.IGNORECASE)
+    if m_rat:
+        rating = parse_rating(m_rat.group(1))
+    if rating is not None and rating < MIN_RATING:
+        return None
+    rating_display = f"{rating:.1f}★" if rating is not None else "Rating: N/A"
+
+    discount_pct: Optional[int] = None
+    m_disc = re.search(r"\b(\d{1,2})%\s*off\b", combined, re.IGNORECASE)
+    if m_disc:
+        discount_pct = int(m_disc.group(1))
+
+    clean_title = _clean_title(candidate.title or "Trending Aesthetic Pick", candidate.platform)
+    if not clean_title:
+        return None
+
+    verified_image = _find_image_via_search(clean_title, candidate.platform)
+    if not verified_image:
+        return None
+
+    return Product(
+        title=clean_title,
+        category=candidate.category,
+        platform=candidate.platform,
+        price_inr=round(price, 2),
+        url=candidate.url,
+        image_url=verified_image,
+        rating=round(rating, 2) if rating is not None else None,
+        rating_display=rating_display,
+        discount_pct=discount_pct,
+    )
+
+
 def verify_candidate(
     candidate: SearchCandidate,
     enable_playwright_fallback: bool = False,
 ) -> Optional[Product]:
-    """Fetch and verify a single SearchCandidate politely."""
+    """Fetch and verify a single SearchCandidate politely, falling back to search metadata if WAF-blocked."""
     _polite_sleep()
     fetched = fetch_html(candidate.url, enable_playwright_fallback=enable_playwright_fallback)
-    if not fetched:
-        return None
+    if fetched:
+        final_url, html = fetched
+        if not _is_waf_block_page(html):
+            platform = identify_platform(final_url)
+            if platform:
+                prod = extract_product_from_html(
+                    html=html,
+                    url=candidate.url,
+                    platform=platform,
+                    category=candidate.category,
+                    fallback_title=candidate.title,
+                    fallback_snippet=candidate.snippet,
+                    verify_images=True,
+                )
+                if prod is not None:
+                    return prod
 
-    final_url, html = fetched
-    platform = identify_platform(final_url)
-    if not platform:
-        return None
-
-    return extract_product_from_html(
-        html=html,
-        url=candidate.url,
-        platform=platform,
-        category=candidate.category,
-        fallback_title=candidate.title,
-        fallback_snippet=candidate.snippet,
-        verify_images=True,
-    )
+    return _verify_from_search_metadata(candidate)
