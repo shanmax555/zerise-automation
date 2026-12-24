@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+output/
+*.csv
+!history.json
+.pytest_cache/
